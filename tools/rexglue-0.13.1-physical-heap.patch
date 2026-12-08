@@ -1,0 +1,88 @@
+diff --git a/src/kernel/memory.cpp b/src/kernel/memory.cpp
+index 73c3af8..ce622cd 100644
+--- a/src/kernel/memory.cpp
++++ b/src/kernel/memory.cpp
+@@ -1312,7 +1312,7 @@ bool BaseHeap::AllocRangeLocked(u32 low_address, u32 high_address, u32 size, u32
+   alignment = rex::RoundUpNonZero(alignment, page_size_);
+   u32 page_count = GetPageCount(size, page_size_, page_size_shift_);
+   low_address = std::max(heap_base_, rex::RoundUpPow2(low_address, alignment));
+-  high_address = std::min(heap_base_ + (heap_size_ - 1), rex::RoundUpPow2(high_address, alignment));
++  high_address = std::min(heap_base_ + (heap_size_ - 1), high_address);
+   if (high_address < low_address) {
+     DeferLog(rex::log::Level::kError, "BaseHeap::Alloc invalid requested range");
+     return false;
+@@ -1983,11 +1983,20 @@ bool PhysicalHeap::AllocRange(u32 low_address, u32 high_address, u32 size, u32 a
+   high_address = std::min(heap_base_ + (heap_size_ - 1), high_address);
+   u32 parent_low_address = GetPhysicalAddress(low_address);
+   u32 parent_high_address = GetPhysicalAddress(high_address);
++  // ponytail: treat page-aligned upper bounds wider than an exact-fit probe (high - low >= size)
++  // as exclusive [low, high) ceilings so pool caps like 0x19000000 stay below 0x19000000 while
++  // Dunia's fixed-block probes (max = base + size - page_size) still include their last page.
++  if ((parent_high_address & (page_size_ - 1)) == 0 && parent_high_address > parent_low_address &&
++      (parent_high_address - parent_low_address) >= size) {
++    parent_high_address -= 1;
++  }
+   u32 parent_address;
+   if (!parent_heap_->AllocRangeLocked(parent_low_address, parent_high_address, size, alignment,
+                                       allocation_type, protect, top_down, &parent_address)) {
+     DeferLog(rex::log::Level::kError,
+-             "PhysicalHeap::AllocRange unable to alloc physical memory in parent heap");
++             "PhysicalHeap::AllocRange unable to alloc physical memory in parent heap: "
++             "physical=[{:08X},{:08X}] size={:08X} alignment={:08X} protect={:X}",
++             parent_low_address, parent_high_address, size, alignment, protect);
+     return false;
+   }
+ 
+diff --git a/tests/unit/kernel/memory_test.cpp b/tests/unit/kernel/memory_test.cpp
+index 3a6450b..cd956ca 100644
+--- a/tests/unit/kernel/memory_test.cpp
++++ b/tests/unit/kernel/memory_test.cpp
+@@ -314,3 +314,48 @@ REX_TEST_CASE("memory: NtProtectVirtualMemory reports the old protection as page
+     CHECK(c.Kernel("NtFreeVirtualMemory", {base_ptr, size_ptr, kMemRelease, 0}) == 0);
+   });
+ }
++
++REX_TEST_CASE("memory: MmAllocatePhysicalMemoryEx stays within inclusive max_addr_range",
++              "[kernel][memory]") {
++  KernelFixture fixture;
++  fixture.RunOnGuestThread([](Caller& c) {
++    // Bounded range with min == 0 and alignment > page size must not round max up past the bound.
++    constexpr u32 kMax = 0x0FFFFFFF;
++    const u32 addr = c.Kernel("MmAllocatePhysicalMemoryEx", {0, 0x1000, 0x04, 0, kMax, 0x10000});
++    CHECKED_ELSE(addr != 0) {
++      FAIL_CHECK("MmAllocatePhysicalMemoryEx failed");
++      return;
++    }
++    const u32 phys = c.Kernel("MmGetPhysicalAddress", {addr});
++    CHECK(phys <= kMax - 0x0FFF);
++    CHECK((phys & 0xFFFF) == 0);
++    c.Kernel("MmFreePhysicalMemory", {0, addr});
++  });
++}
++
++REX_TEST_CASE("memory: MmAllocatePhysicalMemoryEx respects exclusive ceiling vs exact-fit probe",
++              "[kernel][memory]") {
++  KernelFixture fixture;
++  fixture.RunOnGuestThread([](Caller& c) {
++    // Fill [0x19000000..0x19009FFF] boundary neighbor at 0x18FFF000..0x18FFFFFF? Even simpler:
++    // pin [0x1900A000..0x1900FFFF], check min=0 max=0x19000000 never lands at 0x19000000,
++    // then allocate exact-fit probe [0x19000000..0x19009000] size=0xA000 cleanly.
++    const u32 anchor = c.Kernel("MmAllocatePhysicalMemoryEx",
++                                {0, 0x6000, 0x04, 0x1900A000, 0x1900F000, 0});
++    REQUIRE(anchor != 0);
++    // Exhaust [0x18FF0000..0x18FFFFFF] with 64K? Instead verify [0x18FFF000..0x19000000) fits
++    // below 0x19000000 when 0x18FF0000..0x18FFEFFF is free, and min=0x18FFF000 max=0x19000000
++    // size=0x1000 picks 0x18FFF000 (not 0x19000000).
++    const u32 below = c.Kernel("MmAllocatePhysicalMemoryEx",
++                               {0, 0x1000, 0x04, 0x18FFF000, 0x19000000, 0});
++    REQUIRE(below != 0);
++    CHECK(c.Kernel("MmGetPhysicalAddress", {below}) == 0x18FFF000);
++    const u32 exact = c.Kernel("MmAllocatePhysicalMemoryEx",
++                               {0, 0xA000, 0x04, 0x19000000, 0x19009000, 0});
++    REQUIRE(exact != 0);
++    CHECK(c.Kernel("MmGetPhysicalAddress", {exact}) == 0x19000000);
++    c.Kernel("MmFreePhysicalMemory", {0, exact});
++    c.Kernel("MmFreePhysicalMemory", {0, below});
++    c.Kernel("MmFreePhysicalMemory", {0, anchor});
++  });
++}

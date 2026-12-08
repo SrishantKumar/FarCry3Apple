@@ -1,0 +1,17 @@
+[runtime]
+scribble_heap = true
+title_memory_mb = 0
+
+[kernel]
+license_mask = 1
+
+[gpu.vulkan]
+render_target_path = "fbo"
+
+[gpu.xenos]
+readback_resolve = "none"
+direct_host_resolve = true
+async_shader_compilation = true
+
+[apu]
+force_stereo = true

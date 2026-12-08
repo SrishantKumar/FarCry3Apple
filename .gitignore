@@ -1,0 +1,17 @@
+# macOS / editor artifacts
+.DS_Store
+*.bak
+
+# Logs
+*.log
+
+# Disc images and extracted copyrighted game data
+Far Cry 3.iso
+Far Cry 3.dvd
+readme.html
+assets/
+
+# ReXGlue codegen output, CMake build output, and release DMGs
+generated/
+build/
+dist/

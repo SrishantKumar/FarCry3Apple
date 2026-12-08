@@ -1,0 +1,26 @@
+[functions]
+# Context-restore code immediately follows the non-returning bug check.
+"0x8363CE44" = { end = 0x8363CE50 }
+"0x8363CE50" = {}
+
+# cmplwi at 0x83493BCC limits the byte table to indices 0..23.
+"0x83493B70" = { end = 0x83493D58 }
+
+[[switch_tables]]
+address = 0x83493BAC
+register = 11
+labels = [
+  0x83493D1C, 0x83493D1C, 0x83493D50, 0x83493D00,
+  0x83493D28, 0x83493D34, 0x83493D50, 0x83493D44,
+  0x83493C60, 0x83493BB0, 0x83493BC0, 0x83493BC0,
+  0x83493D50, 0x83493BD8, 0x83493BB8, 0x83493D50,
+  0x83493D50, 0x83493D50, 0x83493D50, 0x83493D50,
+  0x83493D50, 0x83493D50, 0x83493D50, 0x83493C40,
+]
+
+[shim]
+ConvertThreadToFiber = 0x8362B0E0
+ConvertFiberToThread = 0x8362B170
+CreateFiber = 0x8362B1C0
+DeleteFiber = 0x8362B2A0
+SwitchToFiber = 0x8362B300

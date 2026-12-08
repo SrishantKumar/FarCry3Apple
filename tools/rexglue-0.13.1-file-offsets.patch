@@ -1,0 +1,95 @@
+diff --git a/src/kernel/object/file_object.cpp b/src/kernel/object/file_object.cpp
+index 337f68e..287a864 100644
+--- a/src/kernel/object/file_object.cpp
++++ b/src/kernel/object/file_object.cpp
+@@ -54,7 +54,7 @@ X_STATUS FileObject::ReadInternal(TitleRuntime& runtime, u32 buffer_address, u32
+                                   u64 byte_offset, u32* out_bytes_read, u32 apc_context,
+                                   bool notify_completion) {
+   auto* memory = StateOf(runtime).GetAddressSpace();
+-  if (byte_offset == static_cast<u64>(-1)) {
++  if (byte_offset == ~u64{0} || byte_offset == ~u64{1}) {
+     byte_offset = position_;
+   }
+ 
+@@ -100,10 +100,7 @@ X_STATUS FileObject::ReadInternal(TitleRuntime& runtime, u32 buffer_address, u32
+               buffer_physical_heap->TriggerCallbacks(buffer_address, buffer_length, true, true);
+             }
+ 
+-            if (byte_offset) {
+-              position_ = byte_offset;
+-            }
+-            position_ += bytes_read;
++            position_ = byte_offset + bytes_read;
+           }
+         }
+       }
+@@ -211,6 +208,7 @@ X_STATUS FileObject::ReadScatter(TitleRuntime& runtime, u32 segments_address, u3
+ 
+   u32 page_size = kPageSize4KiB;
+ 
++  const u64 start = (byte_offset == ~u64{0} || byte_offset == ~u64{1}) ? position_ : byte_offset;
+   u32 read_total = 0;
+   u32 read_remain = length;
+   while (read_remain) {
+@@ -222,18 +220,15 @@ X_STATUS FileObject::ReadScatter(TitleRuntime& runtime, u32 segments_address, u3
+     }
+ 
+     u32 bytes_read = 0;
+-    result = ReadInternal(
+-        runtime, read_buffer, read_length,
+-        byte_offset ? ((byte_offset != ~u64{0} && byte_offset != ~u64{1}) ? byte_offset + read_total
+-                                                                          : byte_offset)
+-                    : -1,
+-        &bytes_read, apc_context, false);
++    result = ReadInternal(runtime, read_buffer, read_length, start + read_total, &bytes_read,
++                          apc_context, false);
+ 
+     if (result != X_STATUS_SUCCESS) {
+       break;
+     }
+ 
+     read_total += bytes_read;
++    if (bytes_read < read_length) break;
+     read_remain -= read_length;
+   }
+ 
+diff --git a/tests/unit/kernel/files_test.cpp b/tests/unit/kernel/files_test.cpp
+index 73d62aa..75871ae 100644
+--- a/tests/unit/kernel/files_test.cpp
++++ b/tests/unit/kernel/files_test.cpp
+@@ -1286,6 +1286,35 @@ REX_TEST_CASE("files: an unbuffered synchronous read completes inline", "[kernel
+   });
+ }
+ 
++REX_TEST_CASE("files: explicit zero resets the scatter read cursor", "[kernel][files][fc3]") {
++  KernelFixture fixture([](const std::filesystem::path& root) {
++    WriteScratch(root, "seek.bin", 12288);
++    std::fstream bytes(root / "scratch" / "seek.bin", std::ios::binary | std::ios::in | std::ios::out);
++    bytes.seekp(4096);
++    bytes.write("BBBB", 4);
++    bytes.seekp(8192);
++    bytes.write("CCCC", 4);
++  });
++  MountScratch(fixture);
++  fixture.RunOnGuestThread([](Caller& c) {
++    const u32 handle = OpenScratch(c, "scratch:\\seek.bin", 0x20);
++    const u32 block = PrefilledBlock(c);
++    const u32 first = c.Alloc(4096);
++    const u32 second = c.Alloc(4096);
++    const u32 segments = c.Alloc(8);
++    c.Store32(segments, first);
++    c.Store32(segments + 4, second);
++    REQUIRE(c.Kernel("NtReadFile", {handle, 0, 0, 0, block, first, 4, c.AllocQuad(8192)}) == 0);
++    REQUIRE(c.Kernel("NtReadFileScatter", {handle, 0, 0, 0, block, segments, 8192, c.AllocQuad(0)}) == 0);
++    CHECK(c.Load32(first) == 0x78787878);
++    CHECK(c.Load32(second) == 0x42424242);
++    CHECK(c.Load32(block + 4) == 8192);
++    REQUIRE(c.Kernel("NtReadFile", {handle, 0, 0, 0, block, first, 4, 0}) == 0);
++    CHECK(c.Load32(first) == 0x43434343);
++    CHECK(c.Kernel("NtClose", {handle}) == 0);
++  });
++}
++
+ REX_TEST_CASE("files: an unbuffered async scatter read returns pending", "[kernel][files]") {
+   KernelFixture fixture(
+       [](const std::filesystem::path& root) { WriteScratch(root, "ug.bin", 1024); });
