@@ -1,7 +1,7 @@
 // The retail English opening has a mono voice track and a stereo music/effects track.
 #include "generated/default/FarCry3_pch.h"
 #include <SDL3/SDL_audio.h>
-#include <rex/platform/file.h>
+#include "bundle_resources.h"
 #include <array>
 #include <cstdio>
 #include <mutex>
@@ -18,7 +18,7 @@ class OpeningSound {
     std::lock_guard lock(mutex_);
     if (!frame || frame > 1557 || frame == last_frame_) return;
     if (!file_) {
-      auto path = rex::platform::GetExecutableFolder().parent_path() / "Resources/opening-en.pcm";
+      auto path = BundleResources() / "opening-en.pcm";
       file_ = std::fopen(path.c_str(), "rb");
       if (!file_) return;
     }

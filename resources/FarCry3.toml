@@ -5,10 +5,26 @@ title_memory_mb = 0
 [kernel]
 license_mask = 1
 
+[gpu]
+# 4 selects 8x for eligible mipmapped textures.
+anisotropic_override = 4
+vblank_rate = 62.0
+
 [gpu.vulkan]
+# Display-space controls. Restart the game after editing.
+grading = true
+gamma = 1.1
+contrast = 1.08
+saturation = 1.15
+vibrance = 0.2
+cas = false
+submit_on_primary_buffer_end = false
 render_target_path = "fbo"
 
 [gpu.xenos]
+# Use "fxaa" to enable edge smoothing.
+swap_post_effect = "none"
+clear_memory_page_state = false
 readback_resolve = "none"
 direct_host_resolve = true
 async_shader_compilation = true

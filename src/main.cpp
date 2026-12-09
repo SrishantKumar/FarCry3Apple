@@ -6,7 +6,7 @@
 
 #include <imgui.h>
 #include <rex/app/title_app.h>
-#include <rex/platform/file.h>
+#include "bundle_resources.h"
 #include <rex/settings_registry.h>
 #include <rex/ui/ui_system.h>
 
@@ -44,6 +44,7 @@ class FarCry3App : public rex::app::TitleApp {
 
 #ifdef __APPLE__
   rex::Result<void> OnConfigure(rex::SettingsRegistry& settings) override {
+    setenv("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS", "0", 0);
     auto configured = TitleApp::OnConfigure(settings);
     if (!configured) return configured;
     if (const char* home = std::getenv("HOME")) {
@@ -51,16 +52,18 @@ class FarCry3App : public rex::app::TitleApp {
       auto paths = settings.SetText(rex::SettingLayer::kTitle, "app.root", root.string());
       if (!paths) return paths;
     }
-    const auto resources = rex::platform::GetExecutableFolder().parent_path() / "Resources";
+    const auto resources = BundleResources();
     auto mappings = settings.SetText(rex::SettingLayer::kTitle, "hid.sdl.mappings_file",
                                      (resources / "gamecontrollerdb.txt").string());
     if (!mappings) return mappings;
     auto defaults = settings.Load(resources / "FarCry3.toml", rex::SettingLayer::kTitle);
     if (!defaults) return defaults;
+#if !TARGET_OS_IOS
     if (auto mnk = settings.SetText(rex::SettingLayer::kTitle, "hid.mnk_mode", "true"); !mnk) {
       return mnk;
     }
-    return settings.SetText(rex::SettingLayer::kTitle, "title.game_root", (resources / "game").string());
+#endif
+    return settings.SetText(rex::SettingLayer::kTitle, "title.game_root", (resources / "game-performance").string());
   }
 #endif
 
@@ -68,4 +71,7 @@ class FarCry3App : public rex::app::TitleApp {
   bool credit_added_ = false;
 };
 
+#if defined(__APPLE__) && TARGET_OS_IOS
+#include <SDL3/SDL_main.h>
+#endif
 REX_TITLE_APP(FarCry3App)

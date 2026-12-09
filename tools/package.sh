@@ -17,6 +17,7 @@ contents="$stage/Far Cry 3.app/Contents"
 # Keep the SDK's Vulkan discovery path while storing its JSON under Resources.
 mv "$contents/MacOS/vulkan" "$contents/Resources/vulkan"
 ln -s ../Resources/vulkan "$contents/MacOS/vulkan"
+find "$stage/Far Cry 3.app" -name .DS_Store -delete
 for lib in "$contents/MacOS/"*.dylib "$contents/Resources/vulkan/lib/"*.dylib; do
   codesign --force --sign - "$lib"
 done

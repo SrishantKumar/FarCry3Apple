@@ -1,0 +1,52 @@
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp b/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
+index eab5887..ab01d63 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
++++ b/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
+@@ -1226,12 +1226,19 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+                                &effect_rect_constants);
+ 
+         u32 effect_constants_size = 0;
+-        union {
++        struct {
+           BilinearConstants bilinear;
++          float grade[4];
++          u32 effects;
+         } effect_constants;
+         switch (guest_output_paint_pipeline_layout_index) {
+           case kGuestOutputPaintPipelineLayoutIndexBilinear: {
+-            effect_constants_size = sizeof(effect_constants.bilinear);
++            effect_constants_size = sizeof(effect_constants);
++            effect_constants.grade[0] = static_cast<float>(1.0 / settings_.gamma.Get());
++            effect_constants.grade[1] = static_cast<float>(settings_.contrast.Get());
++            effect_constants.grade[2] = static_cast<float>(settings_.saturation.Get());
++            effect_constants.grade[3] = static_cast<float>(settings_.vibrance.Get());
++            effect_constants.effects = (settings_.grading.Get() ? 1u : 0u) | (settings_.cas.Get() ? 2u : 0u);
+             effect_constants.bilinear.Initialize(guest_output_flow);
+           } break;
+           default:
+@@ -1472,7 +1479,7 @@ bool VulkanPresenter::InitializeSurfaceIndependent() {
+   for (size_t i = 0; i < static_cast<size_t>(kGuestOutputPaintPipelineLayoutCount); ++i) {
+     switch (static_cast<GuestOutputPaintPipelineLayoutIndex>(i)) {
+       case kGuestOutputPaintPipelineLayoutIndexBilinear:
+-        guest_output_paint_push_constant_range.size = sizeof(BilinearConstants);
++        guest_output_paint_push_constant_range.size = sizeof(BilinearConstants) + 4 * sizeof(float) + sizeof(u32);
+         break;
+       default:
+         REX_UNHANDLED_CASE(static_cast<GuestOutputPaintPipelineLayoutIndex>(i));
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_settings.h b/src/gpu/xenos/host/vulkan/vulkan_settings.h
+index d4ef9a5..114f92b 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_settings.h
++++ b/src/gpu/xenos/host/vulkan/vulkan_settings.h
+@@ -24,6 +24,12 @@ class VulkanSettings : public SettingOwner {
+  public:
+   VulkanSettings() : SettingOwner("gpu.vulkan") {}
+ 
++  REX_SETTING(bool, grading, false, "Apply display-space colour grading");
++  REX_SETTING(f64, gamma, 1.1, "Display-space midtone gamma", Range{0.25, 4.0});
++  REX_SETTING(f64, contrast, 1.08, "Display-space contrast", Range{0.0, 3.0});
++  REX_SETTING(f64, saturation, 1.15, "Display-space saturation", Range{0.0, 3.0});
++  REX_SETTING(f64, vibrance, 0.2, "Low-chroma colour boost", Range{0.0, 1.0});
++  REX_SETTING(bool, cas, false, "Apply contrast-adaptive sharpening");
+   REX_SETTING(i32, device, -1, "Physical device index, -1 selects automatically", Range{-1, 15},
+               kInitOnly);
+   REX_SETTING(bool, readback_resolve, false, "Read render to texture results on the CPU");

@@ -229,6 +229,32 @@ index 6c9dd54..89285b1 100644
                                    ParsedTextureFetchInstruction& instr);
  void ParseAluInstruction(const xenos::ucode::AluInstruction& op, xenos::ShaderType shader_type,
                           ParsedALUInstruction& instr);
+diff --git a/src/gpu/xenos/pipeline/shader/spirv_builder.cpp b/src/gpu/xenos/pipeline/shader/spirv_builder.cpp
+index 4865537..ac6d790 100644
+--- a/src/gpu/xenos/pipeline/shader/spirv_builder.cpp
++++ b/src/gpu/xenos/pipeline/shader/spirv_builder.cpp
+@@ -41,16 +41,15 @@ spv::Id SPIRVBuilder::CreateQuadOp(spv::Op op_code, spv::Id type_id, spv::Id ope
+ 
+ spv::Id SPIRVBuilder::CreateNoContractionUnaryOp(spv::Op op_code, spv::Id type_id,
+                                                  spv::Id operand) {
+-  spv::Id result = createUnaryOp(op_code, type_id, operand);
+-  addDecoration(result, spv::DecorationNoContraction);
+-  return result;
++  // ponytail: Omit DecorationNoContraction so MoltenVK/SPIRV-Cross does not emit
++  // [[clang::optnone]] spvFMul/spvFAdd wrappers across every Xbox ALU instruction.
++  // Upgrade path: gate on #if !REX_PLATFORM_MAC if a title exhibits FMA-induced precision glitches.
++  return createUnaryOp(op_code, type_id, operand);
+ }
+ 
+ spv::Id SPIRVBuilder::CreateNoContractionBinOp(spv::Op op_code, spv::Id type_id, spv::Id operand1,
+                                                spv::Id operand2) {
+-  spv::Id result = createBinOp(op_code, type_id, operand1, operand2);
+-  addDecoration(result, spv::DecorationNoContraction);
+-  return result;
++  return createBinOp(op_code, type_id, operand1, operand2);
+ }
+ 
+ spv::Id SPIRVBuilder::CreateUnaryBuiltinCall(spv::Id result_type, spv::Id builtins, int entry_point,
 diff --git a/src/gpu/xenos/pipeline/shader/spirv_translator.cpp b/src/gpu/xenos/pipeline/shader/spirv_translator.cpp
 index 8ae852d..6ceb20b 100644
 --- a/src/gpu/xenos/pipeline/shader/spirv_translator.cpp
@@ -681,7 +707,7 @@ index a5649f3..80e7050 100644
  
  u32 ParsedTextureFetchInstruction::GetNonZeroResultComponents() const {
 diff --git a/src/gpu/xenos/pipeline/texture/cache.cpp b/src/gpu/xenos/pipeline/texture/cache.cpp
-index d4fc73f..ff4d8b7 100644
+index d4fc73f..c2a85cb 100644
 --- a/src/gpu/xenos/pipeline/texture/cache.cpp
 +++ b/src/gpu/xenos/pipeline/texture/cache.cpp
 @@ -9,6 +9,7 @@
@@ -692,7 +718,55 @@ index d4fc73f..ff4d8b7 100644
  #include <algorithm>
  #include <cstdint>
  #include <utility>
-@@ -734,6 +735,15 @@ void TextureCache::GetTextureKeyFromFetchConstant(const xenos::TextureFetch& fet
+@@ -27,6 +28,12 @@
+ 
+ namespace rex::gpu {
+ 
++std::atomic<bool> g_fc3_trace_watch{false};
++std::atomic<u32> g_fc3_tex_created{0};
++std::atomic<u32> g_fc3_tex_evict{0};
++std::atomic<u32> g_fc3_tex_wcpu{0};
++std::atomic<u32> g_fc3_tex_wgpu{0};
++
+ // Order matches LoadShaderIndex.
+ const TextureCache::LoadShaderInfo TextureCache::kLoadShaderInfo[kLoadShaderCount] = {
+     {3, 4, 1, 4}, {4, 4, 2, 4}, {4, 4, 4, 3}, {4, 4, 8, 2}, {4, 4, 16, 1}, {4, 4, 2, 4},
+@@ -117,6 +124,7 @@ void TextureCache::CompletedSubmissionUpdated(u64 completed_submission_index) {
+     if (found_texture_it != textures_.end()) {
+       REX_ASSERT(found_texture_it->second.get() == texture);
+       textures_.erase(found_texture_it);
++      g_fc3_tex_evict.fetch_add(1, std::memory_order_relaxed);
+     }
+   }
+   if (destroyed_any) {
+@@ -551,9 +559,17 @@ void TextureCache::Texture::WatchCallback(bool is_mip) {
+ }
+ 
+ void TextureCache::WatchCallback(void* context, [[maybe_unused]] void* data, u64 argument,
+-                                 [[maybe_unused]] bool invalidated_by_gpu) {
++                                 bool invalidated_by_gpu) {
+   Texture& texture = *static_cast<Texture*>(context);
++  if (g_fc3_trace_watch.load(std::memory_order_relaxed)) {
++    REXGPU_INFO("FC3_WATCH gpu={} is_mip={} base={:08X}({:X}) mip={:08X}({:X}) {}x{} {}",
++                invalidated_by_gpu, argument != 0, u32(texture.GetKey().base_page) << 12,
++                texture.GetGuestBaseSize(), u32(texture.GetKey().mip_page) << 12,
++                texture.GetGuestMipsSize(), texture.GetKey().GetWidth(), texture.GetKey().GetHeight(),
++                xenos::FormatInfo::Get(texture.GetKey().format)->name);
++  }
+   texture.WatchCallback(argument != 0);
++  (invalidated_by_gpu ? g_fc3_tex_wgpu : g_fc3_tex_wcpu).fetch_add(1, std::memory_order_relaxed);
+   texture.GetTextureCache().texture_became_outdated_.store(true, std::memory_order_release);
+ }
+ 
+@@ -703,6 +719,7 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
+   }
+   REX_PROFILE_PLOT("gpu/texture_cache/textures", textures_.size());
+   texture->LogAction("Created");
++  g_fc3_tex_created.fetch_add(1, std::memory_order_relaxed);
+   return texture;
+ }
+ 
+@@ -734,6 +751,15 @@ void TextureCache::GetTextureKeyFromFetchConstant(const xenos::TextureFetch& fet
          static_cast<u8>(xenos::TextureSign::kUnsigned) * static_cast<u8>(0b01010101);
    }
  
@@ -7407,10 +7481,21 @@ index 5296869..7f845ba 100644
 +    0x00000008, 0x000100FD, 0x00010038,
  };
 diff --git a/src/gpu/xenos/shared_memory.cpp b/src/gpu/xenos/shared_memory.cpp
-index 05ec0ff..0aa4f64 100644
+index 05ec0ff..47e9690 100644
 --- a/src/gpu/xenos/shared_memory.cpp
 +++ b/src/gpu/xenos/shared_memory.cpp
-@@ -407,8 +407,10 @@ bool SharedMemory::UploadMergedRanges(const std::pair<u32, u32>* merged, size_t
+@@ -22,6 +22,10 @@
+ #include <rex/math.h>
+ #include <rex/memory.h>
+ 
++namespace rex::gpu {
++extern std::atomic<bool> g_fc3_trace_watch;
++}  // namespace rex::gpu
++
+ namespace rex::gpu {
+ 
+ SharedMemory::SharedMemory(IPhysicalMemory& memory, IPhysicalWriteWatch& watch)
+@@ -407,8 +411,10 @@ bool SharedMemory::UploadMergedRanges(const std::pair<u32, u32>* merged, size_t
      }
      if (!upload_ranges_.empty()) {
        std::pair<u32, u32>& last_upload_range = upload_ranges_.back();
@@ -7423,56 +7508,150 @@ index 05ec0ff..0aa4f64 100644
          return;
        }
      }
+@@ -493,6 +499,10 @@ bool SharedMemory::RequestRange(u32 start, u32 length) {
+ PhysicalRange SharedMemory::OnPhysicalWrite(PhysicalRange range, bool exact_range) {
+   u32 physical_address_start = range.address;
+   u32 length = range.length;
++  if (g_fc3_trace_watch.load(std::memory_order_relaxed)) {
++    REXGPU_INFO("FC3_PHYS_WRITE addr={:08X} len={:X} exact={}", physical_address_start, length,
++                exact_range);
++  }
+   if (length == 0 || physical_address_start >= kBufferSize) {
+     return PhysicalRange{0, UINT32_MAX};
+   }
+@@ -504,19 +514,11 @@ PhysicalRange SharedMemory::OnPhysicalWrite(PhysicalRange range, bool exact_rang
+   u32 block_first = page_first >> 6;
+   u32 block_last = page_last >> 6;
+ 
+-  if (!exact_range) {
+-    if (page_first & 63) {
+-      u64 gpu_written_start = system_page_flags_valid_and_gpu_written_[block_first];
+-      gpu_written_start &= (static_cast<u64>(1) << (page_first & 63)) - 1;
+-      page_first = (page_first & ~static_cast<u32>(63)) + (64 - rex::lzcnt(gpu_written_start));
+-    }
+-    if ((page_last & 63) != 63) {
+-      u64 gpu_written_end = system_page_flags_valid_and_gpu_written_[block_last];
+-      gpu_written_end &= ~((static_cast<u64>(1) << ((page_last & 63) + 1)) - 1);
+-      page_last = (page_last & ~static_cast<u32>(63)) +
+-                  (std::max(rex::tzcnt(gpu_written_end), static_cast<u8>(1)) - 1);
+-    }
+-  }
++  // ponytail: Skipping 64-page block expansion prevents 1 MB false-invalidation storms on 16 KB
++  // M1 pages where dynamic CPU writes wipe static DXT texture watches across the block.
++  // Upgrade path: re-enable sub-block batching capped to <= 64 KB if a title hits >5 ms/frame in
++  // access violation callbacks.
++  (void)exact_range;
+ 
+   for (u32 i = block_first; i <= block_last; ++i) {
+     u64 invalidate_bits = UINT64_MAX;
 diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
-index b71d83f..268d950 100644
+index b71d83f..790c585 100644
 --- a/src/gpu/xenos/vulkan/command_processor.cpp
 +++ b/src/gpu/xenos/vulkan/command_processor.cpp
-@@ -13,6 +13,7 @@
+@@ -12,7 +12,10 @@
+ #include <algorithm>
  #include <array>
  #include <bit>
++#include <chrono>
++#include <cstdlib>
  #include <cstdint>
 +#include <cstdio>
  #include <cstring>
  #include <iterator>
  #include <mutex>
-@@ -57,6 +58,11 @@ namespace rex::gpu::vulkan {
+@@ -53,9 +56,35 @@
  
- namespace {
+ static_assert(GLSLANG_VERSION_MAJOR == 11);
+ 
++namespace rex::gpu {
++extern std::atomic<bool> g_fc3_trace_watch;
++extern std::atomic<u32> g_fc3_tex_created;
++extern std::atomic<u32> g_fc3_tex_evict;
++extern std::atomic<u32> g_fc3_tex_wcpu;
++extern std::atomic<u32> g_fc3_tex_wgpu;
++}  // namespace rex::gpu
++
+ namespace rex::gpu::vulkan {
  
 +bool g_fc3_trace_frame = false;
++u32 g_fc3_rp = 0;
++u32 g_fc3_oq = 0;
++u32 g_fc3_disp = 0;
++u32 g_fc3_cpbuf = 0;
++u32 g_fc3_cpimg = 0;
++u32 g_fc3_rt_disp = 0;
++
++void Fc3ReportGpuTimestamps(const gpu::vulkan::VulkanDevice* vulkan_device, VkFence fence,
++                            u32 submit_idx);
++
+ namespace {
 +u32 g_fc3_swap_idx = 0;
 +u32 g_fc3_draw_idx = 0;
 +u32 g_fc3_copy_idx = 0;
-+
++u32 g_fc3_submits = 0;
++u64 g_fc3_acquire_us = 0;
++u64 g_fc3_vksubmit_us = 0;
++u64 g_fc3_fence_us = 0;
+ 
  constexpr TBuiltInResource kGlslangDefaultTBuiltInResource = {
      /* .maxLights = */ 32,
-     /* .maxClipPlanes = */ 6,
-@@ -2138,6 +2144,32 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+@@ -2138,6 +2167,63 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
    vertex_buffers_in_sync_[0] = 0;
    vertex_buffers_in_sync_[1] = 0;
  
++  const u32 txnew = g_fc3_tex_created.exchange(0, std::memory_order_relaxed);
++  const u32 txev = g_fc3_tex_evict.exchange(0, std::memory_order_relaxed);
++  const u32 txcpu = g_fc3_tex_wcpu.exchange(0, std::memory_order_relaxed);
++  const u32 txgpu = g_fc3_tex_wgpu.exchange(0, std::memory_order_relaxed);
++  static const bool log_frame_times = std::getenv("FC3_FRAME_TIMES") != nullptr;
++  if (log_frame_times) {
++    const auto now = std::chrono::steady_clock::now().time_since_epoch();
++    REXGPU_INFO(
++        "FC3_PRESENT {} {} draws={} copies={} submits={} acq={} vksub={} fence={} rp={} oq={} "
++        "disp={} rtdisp={} cpbuf={} cpimg={} txnew={} txcpu={} txgpu={} txev={}",
++        g_fc3_swap_idx, std::chrono::duration_cast<std::chrono::microseconds>(now).count(),
++        g_fc3_draw_idx, g_fc3_copy_idx, g_fc3_submits, g_fc3_acquire_us, g_fc3_vksubmit_us,
++        g_fc3_fence_us, g_fc3_rp, g_fc3_oq, g_fc3_disp, g_fc3_rt_disp, g_fc3_cpbuf, g_fc3_cpimg,
++        txnew, txcpu, txgpu, txev);
++  }
++  g_fc3_submits = 0;
++  g_fc3_acquire_us = 0;
++  g_fc3_vksubmit_us = 0;
++  g_fc3_fence_us = 0;
++  g_fc3_rp = 0;
++  g_fc3_oq = 0;
++  g_fc3_disp = 0;
++  g_fc3_rt_disp = 0;
++  g_fc3_cpbuf = 0;
++  g_fc3_cpimg = 0;
++
 +  if (g_fc3_swap_idx == 0) {
 +    REXGPU_INFO(
 +        "FC3_CFG: allow_invalid={} rt_path={} direct_resolve={} readback={} unorm16_gamma={} "
-+        "snorm16_full={}",
++        "snorm16_full={} oq={} msaa2x={} memex_rb={}",
 +        GetXenosSettings().allow_invalid_fetch_constants.Get(),
 +        GetVulkanSettings().render_target_path.Get(),
 +        GetXenosSettings().direct_host_resolve.Get(),
 +        GetXenosSettings().readback_resolve.Get(),
 +        GetXenosSettings().gamma_render_target_as_unorm16.Get(),
-+        GetXenosSettings().snorm16_render_target_full_range.Get());
++        GetXenosSettings().snorm16_render_target_full_range.Get(),
++        GetXenosSettings().occlusion_query_enable.Get(),
++        GetXenosSettings().native_2x_msaa.Get(),
++        GetXenosSettings().readback_memexport.Get());
 +  }
 +  if (g_fc3_trace_frame) {
 +    REXGPU_INFO("FC3_TRACE_END swap={} draws={} copies={} fb={:08X} {}x{}", g_fc3_swap_idx,
 +                g_fc3_draw_idx, g_fc3_copy_idx, frontbuffer_ptr, frontbuffer_width,
 +                frontbuffer_height);
 +    g_fc3_trace_frame = false;
++    rex::gpu::g_fc3_trace_watch.store(false, std::memory_order_relaxed);
 +  }
 +  ++g_fc3_swap_idx;
 +  g_fc3_draw_idx = 0;
 +  g_fc3_copy_idx = 0;
 +  if (std::remove("/tmp/fc3-trace-next") == 0) {
 +    g_fc3_trace_frame = true;
++    rex::gpu::g_fc3_trace_watch.store(true, std::memory_order_relaxed);
 +    REXGPU_INFO("FC3_TRACE_BEGIN swap={} fb={:08X} {}x{}", g_fc3_swap_idx, frontbuffer_ptr,
 +                frontbuffer_width, frontbuffer_height);
 +  }
@@ -7480,7 +7659,7 @@ index b71d83f..268d950 100644
    if (!graphics_system_)
      return;
    gpu::Presenter* presenter = graphics_system_->GetHostPresenter();
-@@ -3911,6 +3943,25 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+@@ -3911,6 +3997,25 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
      }
    }
  
@@ -7506,7 +7685,7 @@ index b71d83f..268d950 100644
    return true;
  }
  
-@@ -4421,7 +4472,37 @@ bool VulkanCommandProcessor::IssueCopyReadbackResolvePath() {
+@@ -4421,7 +4526,37 @@ bool VulkanCommandProcessor::IssueCopyReadbackResolvePath() {
      if (destination) {
        std::memcpy(destination, readback.mapped_data[read_index], written_length);
      }
@@ -7545,7 +7724,7 @@ index b71d83f..268d950 100644
  
    readback.current_index = 1 - readback.current_index;
    return true;
-@@ -4549,8 +4630,10 @@ void VulkanCommandProcessor::ShutdownOcclusionQueryResources() {
+@@ -4549,8 +4684,10 @@ void VulkanCommandProcessor::ShutdownOcclusionQueryResources() {
  void VulkanCommandProcessor::DisableHostOcclusionQueries() {
    if (active_occlusion_query_.valid && occlusion_query_pool_ != VK_NULL_HANDLE) {
      if (BeginSubmission(true)) {
@@ -7556,7 +7735,22 @@ index b71d83f..268d950 100644
        EndSubmission(false);
      }
    }
-@@ -5003,14 +5086,14 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+@@ -4691,9 +4828,14 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(u64 await_submiss
+     while (fences_awaited < fences_to_await) {
+       const u32 chunk_size =
+           static_cast<u32>(std::min(kFenceWaitChunkSize, fences_to_await - fences_awaited));
++      const auto f_t0 = std::chrono::steady_clock::now();
+       VkResult wait_result = dfn.vkWaitForFences(
+           device, chunk_size, submissions_in_flight_fences_.data() + fences_awaited, VK_TRUE,
+           UINT64_MAX);
++      g_fc3_fence_us += static_cast<u64>(
++          std::chrono::duration_cast<std::chrono::microseconds>(
++              std::chrono::steady_clock::now() - f_t0)
++              .count());
+       if (wait_result != VK_SUCCESS) {
+         REXGPU_ERROR("Failed to await submission completion Vulkan fences");
+         if (wait_result == VK_ERROR_DEVICE_LOST) {
+@@ -5003,14 +5145,14 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
    if (submission_open_) {
      REX_ASSERT(!scratch_buffer_used_);
  
@@ -7573,7 +7767,28 @@ index b71d83f..268d950 100644
      pipeline_cache_->EndSubmission();
  
      render_target_cache_->EndSubmission();
-@@ -6217,6 +6300,16 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
+@@ -5109,9 +5251,20 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+     }
+     VkResult submit_result;
+     {
++      const auto s_t0 = std::chrono::steady_clock::now();
+       gpu::vulkan::VulkanDevice::Queue::Acquisition queue_acquisition =
+           vulkan_device->AcquireQueue(vulkan_device->GetQueueFamilyGraphicsCompute(), 0);
++      const auto s_t1 = std::chrono::steady_clock::now();
+       submit_result = dfn.vkQueueSubmit(queue_acquisition.GetQueue(), 1, &submit_info, fence);
++      const auto s_t2 = std::chrono::steady_clock::now();
++      ++g_fc3_submits;
++      g_fc3_acquire_us += static_cast<u64>(
++          std::chrono::duration_cast<std::chrono::microseconds>(s_t1 - s_t0).count());
++      g_fc3_vksubmit_us += static_cast<u64>(
++          std::chrono::duration_cast<std::chrono::microseconds>(s_t2 - s_t1).count());
++    }
++    if (submit_result == VK_SUCCESS && g_fc3_trace_frame) {
++      Fc3ReportGpuTimestamps(vulkan_device, fence, g_fc3_submits);
+     }
+     if (submit_result != VK_SUCCESS) {
+       REXGPU_ERROR("Failed to submit a Vulkan command buffer");
+@@ -6217,6 +6370,16 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
        descriptor_image_info.imageView = texture_cache_->GetActiveBindingOrNullImageView(
            texture_binding.fetch_constant, texture_binding.dimension,
            static_cast<bool>(texture_binding.is_signed));
@@ -7590,6 +7805,303 @@ index b71d83f..268d950 100644
        descriptor_image_info.imageLayout = descriptor_image_info.imageView != VK_NULL_HANDLE
                                                ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
                                                : VK_IMAGE_LAYOUT_UNDEFINED;
+diff --git a/src/gpu/xenos/vulkan/deferred_command_buffer.cpp b/src/gpu/xenos/vulkan/deferred_command_buffer.cpp
+index fdefb09..c44d6c6 100644
+--- a/src/gpu/xenos/vulkan/deferred_command_buffer.cpp
++++ b/src/gpu/xenos/vulkan/deferred_command_buffer.cpp
+@@ -9,9 +9,11 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <algorithm>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
++#include <vector>
+ 
+ #include <rex/assert.h>
+ #include <rex/platform/perf.h>
+@@ -21,6 +23,84 @@
+ 
+ namespace rex::gpu::vulkan {
+ 
++extern bool g_fc3_trace_frame;
++extern u32 g_fc3_rp;
++extern u32 g_fc3_oq;
++extern u32 g_fc3_disp;
++extern u32 g_fc3_cpbuf;
++extern u32 g_fc3_cpimg;
++
++namespace {
++struct Fc3TsSpan {
++  const char* kind;
++  u32 q0;
++  u32 q1;
++  u32 count;
++  u32 draw_idx;
++};
++constexpr u32 kFc3MaxTsQueries = 4096;
++VkQueryPool g_fc3_ts_pool = VK_NULL_HANDLE;
++PFN_vkCmdWriteTimestamp g_fc3_write_ts = nullptr;
++PFN_vkGetQueryPoolResults g_fc3_get_q_results = nullptr;
++double g_fc3_ts_period_us = 0.0;
++std::vector<Fc3TsSpan> g_fc3_ts_spans;
++u32 g_fc3_ts_next = 0;
++}  // namespace
++
++void Fc3ReportGpuTimestamps(const gpu::vulkan::VulkanDevice* vulkan_device, VkFence fence,
++                            u32 submit_idx) {
++  if (!g_fc3_trace_frame || g_fc3_ts_pool == VK_NULL_HANDLE || !g_fc3_get_q_results ||
++      g_fc3_ts_next < 2) {
++    return;
++  }
++  const auto& dfn = vulkan_device->GetFunctions();
++  const VkDevice device = vulkan_device->GetDevice();
++  dfn.vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
++  std::vector<u64> vals(g_fc3_ts_next, 0);
++  VkResult res = g_fc3_get_q_results(
++      device, g_fc3_ts_pool, 0, g_fc3_ts_next, vals.size() * sizeof(u64), vals.data(), sizeof(u64),
++      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
++  if (res != VK_SUCCESS) {
++    REXGPU_INFO("FC3_TS submit={} get_results_failed={}", submit_idx, static_cast<int>(res));
++    return;
++  }
++  const double total_us =
++      (vals[g_fc3_ts_next - 1] >= vals[0])
++          ? static_cast<double>(vals[g_fc3_ts_next - 1] - vals[0]) * g_fc3_ts_period_us
++          : 0.0;
++  double rp_us = 0, disp_us = 0, cpbuf_us = 0, cpimg_us = 0;
++  struct SpanTime {
++    double us;
++    Fc3TsSpan s;
++  };
++  std::vector<SpanTime> top;
++  top.reserve(g_fc3_ts_spans.size());
++  for (const auto& s : g_fc3_ts_spans) {
++    const double us = (s.q1 < vals.size() && s.q0 < vals.size() && vals[s.q1] >= vals[s.q0])
++                          ? static_cast<double>(vals[s.q1] - vals[s.q0]) * g_fc3_ts_period_us
++                          : 0.0;
++    if (s.kind[0] == 'R')
++      rp_us += us;
++    else if (s.kind[0] == 'D')
++      disp_us += us;
++    else if (s.kind[2] == 'B')
++      cpbuf_us += us;
++    else
++      cpimg_us += us;
++    top.push_back({us, s});
++  }
++  REXGPU_INFO(
++      "FC3_TS_SUMMARY submit={} queries={} spans={} total_ms={:.3f} rp_ms={:.3f} disp_ms={:.3f} "
++      "cpbuf_ms={:.3f} cpimg_ms={:.3f}",
++      submit_idx, g_fc3_ts_next, g_fc3_ts_spans.size(), total_us / 1000.0, rp_us / 1000.0,
++      disp_us / 1000.0, cpbuf_us / 1000.0, cpimg_us / 1000.0);
++  std::sort(top.begin(), top.end(), [](const SpanTime& a, const SpanTime& b) { return a.us > b.us; });
++  for (size_t i = 0; i < std::min<size_t>(12, top.size()); ++i) {
++    REXGPU_INFO("FC3_TS_TOP #{}: kind={} ms={:.3f} count={} draw_idx={}", i, top[i].s.kind,
++                top[i].us / 1000.0, top[i].s.count, top[i].s.draw_idx);
++  }
++}
++
+ DeferredCommandBuffer::DeferredCommandBuffer(const VulkanCommandProcessor& command_processor,
+                                              size_t initial_size)
+     : command_processor_(command_processor) {
+@@ -36,8 +116,38 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+   REX_PROFILE_SCOPE("gpu");
+ #endif  // REXGPU_FINE_GRAINED_DRAW_SCOPES
+ 
+-  const gpu::vulkan::VulkanDevice::Functions& dfn =
+-      command_processor_.GetVulkanDevice()->GetFunctions();
++  const gpu::vulkan::VulkanDevice* vulkan_device = command_processor_.GetVulkanDevice();
++  const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
++  bool ts_active = false;
++  if (g_fc3_trace_frame) {
++    if (!g_fc3_write_ts) {
++      const auto& ifn = vulkan_device->GetVulkanInstance()->GetFunctions();
++      const VkDevice device = vulkan_device->GetDevice();
++      g_fc3_write_ts = reinterpret_cast<PFN_vkCmdWriteTimestamp>(
++          ifn.vkGetDeviceProcAddr(device, "vkCmdWriteTimestamp"));
++      g_fc3_get_q_results = reinterpret_cast<PFN_vkGetQueryPoolResults>(
++          ifn.vkGetDeviceProcAddr(device, "vkGetQueryPoolResults"));
++      VkPhysicalDeviceProperties props{};
++      ifn.vkGetPhysicalDeviceProperties(vulkan_device->GetPhysicalDevice(), &props);
++      g_fc3_ts_period_us = static_cast<double>(props.limits.timestampPeriod) / 1000.0;
++      if (g_fc3_write_ts && g_fc3_get_q_results && g_fc3_ts_period_us > 0.0) {
++        VkQueryPoolCreateInfo qci{};
++        qci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
++        qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
++        qci.queryCount = kFc3MaxTsQueries;
++        dfn.vkCreateQueryPool(device, &qci, nullptr, &g_fc3_ts_pool);
++      }
++    }
++    if (g_fc3_ts_pool != VK_NULL_HANDLE && g_fc3_write_ts) {
++      ts_active = true;
++      g_fc3_ts_spans.clear();
++      g_fc3_ts_next = 0;
++      dfn.vkCmdResetQueryPool(command_buffer, g_fc3_ts_pool, 0, kFc3MaxTsQueries);
++      g_fc3_write_ts(command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_fc3_ts_pool,
++                     g_fc3_ts_next++);
++    }
++  }
++  u32 ts_rp_q0 = UINT32_MAX, ts_rp_draws = 0, ts_rp_first_draw = 0, ts_draw_cursor = 0;
+   const uintmax_t* stream = command_stream_.Data();
+   size_t stream_remaining = command_stream_.Size();
+   while (stream_remaining) {
+@@ -64,12 +174,22 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+         } else {
+           render_pass_begin_info.pClearValues = nullptr;
+         }
++        u32 rp_q0 = UINT32_MAX;
++        if (ts_active && g_fc3_ts_next + 2 < kFc3MaxTsQueries) {
++          rp_q0 = g_fc3_ts_next++;
++          g_fc3_write_ts(command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_fc3_ts_pool, rp_q0);
++        }
+         dfn.vkCmdBeginRenderPass(command_buffer, &render_pass_begin_info, args.contents);
++        ++g_fc3_rp;
++        ts_rp_q0 = rp_q0;
++        ts_rp_draws = 0;
++        ts_rp_first_draw = ts_draw_cursor;
+       } break;
+ 
+       case Command::kVkBeginQuery: {
+         auto& args = *reinterpret_cast<const ArgsVkBeginQuery*>(stream);
+         dfn.vkCmdBeginQuery(command_buffer, args.query_pool, args.query, args.flags);
++        ++g_fc3_oq;
+       } break;
+ 
+       case Command::kVkBindDescriptorSets: {
+@@ -139,20 +259,42 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+ 
+       case Command::kVkCopyBuffer: {
+         auto& args = *reinterpret_cast<const ArgsVkCopyBuffer*>(stream);
++        u32 q0 = UINT32_MAX;
++        if (ts_active && g_fc3_ts_next + 2 < kFc3MaxTsQueries) {
++          q0 = g_fc3_ts_next++;
++          g_fc3_write_ts(command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_fc3_ts_pool, q0);
++        }
+         dfn.vkCmdCopyBuffer(command_buffer, args.src_buffer, args.dst_buffer, args.region_count,
+                             reinterpret_cast<const VkBufferCopy*>(
+                                 reinterpret_cast<const u8*>(stream) +
+                                 rex::RoundUpPow2(sizeof(ArgsVkCopyBuffer), alignof(VkBufferCopy))));
++        ++g_fc3_cpbuf;
++        if (q0 != UINT32_MAX) {
++          u32 q1 = g_fc3_ts_next++;
++          g_fc3_write_ts(command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_fc3_ts_pool, q1);
++          g_fc3_ts_spans.push_back({"CPBUF", q0, q1, args.region_count, ts_draw_cursor});
++        }
+       } break;
+ 
+       case Command::kVkCopyBufferToImage: {
+         auto& args = *reinterpret_cast<const ArgsVkCopyBufferToImage*>(stream);
++        u32 q0 = UINT32_MAX;
++        if (ts_active && g_fc3_ts_next + 2 < kFc3MaxTsQueries) {
++          q0 = g_fc3_ts_next++;
++          g_fc3_write_ts(command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_fc3_ts_pool, q0);
++        }
+         dfn.vkCmdCopyBufferToImage(
+             command_buffer, args.src_buffer, args.dst_image, args.dst_image_layout,
+             args.region_count,
+             reinterpret_cast<const VkBufferImageCopy*>(
+                 reinterpret_cast<const u8*>(stream) +
+                 rex::RoundUpPow2(sizeof(ArgsVkCopyBufferToImage), alignof(VkBufferImageCopy))));
++        ++g_fc3_cpimg;
++        if (q0 != UINT32_MAX) {
++          u32 q1 = g_fc3_ts_next++;
++          g_fc3_write_ts(command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_fc3_ts_pool, q1);
++          g_fc3_ts_spans.push_back({"CPIMG", q0, q1, args.region_count, ts_draw_cursor});
++        }
+       } break;
+ 
+       case Command::kVkCopyQueryPoolResults: {
+@@ -164,20 +306,37 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+ 
+       case Command::kVkDispatch: {
+         auto& args = *reinterpret_cast<const ArgsVkDispatch*>(stream);
++        u32 q0 = UINT32_MAX;
++        if (ts_active && g_fc3_ts_next + 2 < kFc3MaxTsQueries) {
++          q0 = g_fc3_ts_next++;
++          g_fc3_write_ts(command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_fc3_ts_pool, q0);
++        }
+         dfn.vkCmdDispatch(command_buffer, args.group_count_x, args.group_count_y,
+                           args.group_count_z);
++        ++g_fc3_disp;
++        if (q0 != UINT32_MAX) {
++          u32 q1 = g_fc3_ts_next++;
++          g_fc3_write_ts(command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_fc3_ts_pool, q1);
++          g_fc3_ts_spans.push_back(
++              {"DISP", q0, q1, args.group_count_x * args.group_count_y * args.group_count_z,
++               ts_draw_cursor});
++        }
+       } break;
+ 
+       case Command::kVkDraw: {
+         auto& args = *reinterpret_cast<const ArgsVkDraw*>(stream);
+         dfn.vkCmdDraw(command_buffer, args.vertex_count, args.instance_count, args.first_vertex,
+                       args.first_instance);
++        ++ts_rp_draws;
++        ++ts_draw_cursor;
+       } break;
+ 
+       case Command::kVkDrawIndexed: {
+         auto& args = *reinterpret_cast<const ArgsVkDrawIndexed*>(stream);
+         dfn.vkCmdDrawIndexed(command_buffer, args.index_count, args.instance_count,
+                              args.first_index, args.vertex_offset, args.first_instance);
++        ++ts_rp_draws;
++        ++ts_draw_cursor;
+       } break;
+ 
+       case Command::kVkEndQuery: {
+@@ -187,6 +346,12 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+ 
+       case Command::kVkEndRenderPass:
+         dfn.vkCmdEndRenderPass(command_buffer);
++        if (ts_rp_q0 != UINT32_MAX && g_fc3_ts_next + 1 < kFc3MaxTsQueries) {
++          u32 q1 = g_fc3_ts_next++;
++          g_fc3_write_ts(command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_fc3_ts_pool, q1);
++          g_fc3_ts_spans.push_back({"RP", ts_rp_q0, q1, ts_rp_draws, ts_rp_first_draw});
++          ts_rp_q0 = UINT32_MAX;
++        }
+         break;
+ 
+       case Command::kVkBeginRendering: {
+@@ -219,11 +384,26 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+         rendering_info.pColorAttachments = color_attachments;
+         rendering_info.pDepthAttachment = depth_attachment;
+         rendering_info.pStencilAttachment = stencil_attachment;
++        u32 rp_q0 = UINT32_MAX;
++        if (ts_active && g_fc3_ts_next + 2 < kFc3MaxTsQueries) {
++          rp_q0 = g_fc3_ts_next++;
++          g_fc3_write_ts(command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_fc3_ts_pool, rp_q0);
++        }
+         dfn.vkCmdBeginRendering(command_buffer, &rendering_info);
++        ++g_fc3_rp;
++        ts_rp_q0 = rp_q0;
++        ts_rp_draws = 0;
++        ts_rp_first_draw = ts_draw_cursor;
+       } break;
+ 
+       case Command::kVkEndRendering:
+         dfn.vkCmdEndRendering(command_buffer);
++        if (ts_rp_q0 != UINT32_MAX && g_fc3_ts_next + 1 < kFc3MaxTsQueries) {
++          u32 q1 = g_fc3_ts_next++;
++          g_fc3_write_ts(command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_fc3_ts_pool, q1);
++          g_fc3_ts_spans.push_back({"RP", ts_rp_q0, q1, ts_rp_draws, ts_rp_first_draw});
++          ts_rp_q0 = UINT32_MAX;
++        }
+         break;
+ 
+       case Command::kVkPipelineBarrier: {
+@@ -321,6 +501,10 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+     stream += header.arguments_size_elements;
+     stream_remaining -= header.arguments_size_elements;
+   }
++  if (ts_active && g_fc3_ts_next < kFc3MaxTsQueries) {
++    g_fc3_write_ts(command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_fc3_ts_pool,
++                   g_fc3_ts_next++);
++  }
+ }
+ 
+ void DeferredCommandBuffer::CmdVkPipelineBarrier(
 diff --git a/src/gpu/xenos/vulkan/primitive_processor.cpp b/src/gpu/xenos/vulkan/primitive_processor.cpp
 index e012a84..4883804 100644
 --- a/src/gpu/xenos/vulkan/primitive_processor.cpp
@@ -7605,10 +8117,27 @@ index e012a84..4883804 100644
      return false;
    }
 diff --git a/src/gpu/xenos/vulkan/render_target_cache.cpp b/src/gpu/xenos/vulkan/render_target_cache.cpp
-index fc283ce..4bef398 100644
+index fc283ce..e962bec 100644
 --- a/src/gpu/xenos/vulkan/render_target_cache.cpp
 +++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
-@@ -1655,7 +1655,9 @@ VkFormat VulkanRenderTargetCache::GetColorOwnershipTransferVulkanFormat(
+@@ -43,6 +43,8 @@
+ 
+ namespace rex::gpu::vulkan {
+ 
++extern u32 g_fc3_rt_disp;
++
+ namespace shaders {
+ #include "../shaders/vulkan_spirv/host_depth_store_1xmsaa_cs.h"
+ #include "../shaders/vulkan_spirv/host_depth_store_2xmsaa_cs.h"
+@@ -1187,6 +1189,7 @@ bool VulkanRenderTargetCache::Resolve(IPhysicalMemory& memory, VulkanSharedMemor
+           }
+           command_processor_.SubmitBarriers(true);
+           command_buffer.CmdVkDispatch(copy_group_count_x, copy_group_count_y, 1);
++          ++g_fc3_rt_disp;
+ 
+           texture_cache.MarkRangeAsResolved(resolve_info.copy_dest_extent_start,
+                                             resolve_info.copy_dest_extent_length);
+@@ -1655,7 +1658,9 @@ VkFormat VulkanRenderTargetCache::GetColorOwnershipTransferVulkanFormat(
    }
    const gpu::vulkan::VulkanDevice::Properties& device_properties =
        command_processor_.GetVulkanDevice()->GetProperties();
@@ -7618,7 +8147,7 @@ index fc283ce..4bef398 100644
        (device_properties.framebufferColorSampleCounts & transfer_sample_count) != 0 &&
        (device_properties.sampledImageIntegerSampleCounts & transfer_sample_count) != 0;
    switch (format) {
-@@ -2994,8 +2996,10 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(TransferShaderKey key)
+@@ -2994,8 +2999,10 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(TransferShaderKey key)
            type_float2, ext_inst_glsl_std_450, GLSLstd450UnpackHalf2x16, packed_word);
        return builder.createCompositeExtract(component_pair, type_float, component_index & 1);
      }
@@ -7631,7 +8160,7 @@ index fc283ce..4bef398 100644
      spv::Id component_float =
          builder.createBinOp(spv::OpFMul, type_float,
                              builder.createUnaryOp(spv::OpConvertSToF, type_float, component_snorm),
-@@ -3211,7 +3215,7 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(TransferShaderKey key)
+@@ -3211,7 +3218,7 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(TransferShaderKey key)
                       (dest_color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8 ||
                        dest_color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA)) {
              if (source_color_format != dest_color_format) {
@@ -7640,6 +8169,22 @@ index fc283ce..4bef398 100644
                  for (u32 i = 0; i < 3; ++i) {
                    source_color[0][i] = linear_to_pwl_gamma(source_color[0][i], true);
                  }
+@@ -4252,6 +4259,7 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
+             sizeof(host_depth_store_rectangle_constant), &host_depth_store_rectangle_constant);
+         command_processor_.SubmitBarriers(true);
+         command_buffer.CmdVkDispatch(group_count_x, group_count_y, 1);
++        ++g_fc3_rt_disp;
+         MarkEDRAMBufferModified();
+       }
+     }
+@@ -5637,6 +5645,7 @@ bool VulkanRenderTargetCache::DumpRenderTargets(u32 dump_base, u32 dump_row_leng
+            (kDumpSamplesPerGroupY - 1)) /
+               kDumpSamplesPerGroupY,
+           1);
++      ++g_fc3_rt_disp;
+     }
+     MarkEDRAMBufferModified();
+   }
 diff --git a/src/gpu/xenos/vulkan/shared_memory.cpp b/src/gpu/xenos/vulkan/shared_memory.cpp
 index 7b91460..7e79822 100644
 --- a/src/gpu/xenos/vulkan/shared_memory.cpp
@@ -7653,6 +8198,37 @@ index 7b91460..7e79822 100644
        return;
      case Usage::kTransferDestination:
        stage_mask = VK_PIPELINE_STAGE_TRANSFER_BIT;
+diff --git a/src/gpu/xenos/vulkan/texture_cache.cpp b/src/gpu/xenos/vulkan/texture_cache.cpp
+index c1c61d1..b93db3b 100644
+--- a/src/gpu/xenos/vulkan/texture_cache.cpp
++++ b/src/gpu/xenos/vulkan/texture_cache.cpp
+@@ -31,6 +31,8 @@
+ 
+ namespace rex::gpu::vulkan {
+ 
++extern bool g_fc3_trace_frame;
++
+ namespace shaders {
+ #include "../shaders/vulkan_spirv/texture_load_128bpb_cs.h"
+ #include "../shaders/vulkan_spirv/texture_load_128bpb_scaled_cs.h"
+@@ -1139,6 +1141,17 @@ bool VulkanTextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
+                                                                bool load_mips) {
+   VulkanTexture& vulkan_texture = static_cast<VulkanTexture&>(texture);
+   TextureKey texture_key = vulkan_texture.GetKey();
++  if (g_fc3_trace_frame) {
++    REXGPU_INFO(
++        "FC3_TEX load_base={} load_mips={} {}x{}x{} fmt={} tiled={} scaled={} mips={} "
++        "base={:08X}({:X}) mip={:08X}({:X})",
++        load_base, load_mips, texture_key.GetWidth(), texture_key.GetHeight(),
++        texture_key.GetDepthOrArraySize(), xenos::FormatInfo::Get(texture_key.format)->name,
++        u32(texture_key.tiled), u32(texture_key.scaled_resolve),
++        u32(texture_key.mip_max_level) + 1, u32(texture_key.base_page) << 12,
++        vulkan_texture.GetGuestBaseSize(), u32(texture_key.mip_page) << 12,
++        vulkan_texture.GetGuestMipsSize());
++  }
+ 
+   const HostFormatPair& host_format_pair = GetHostFormatPair(texture_key);
+   bool host_format_is_signed;
 diff --git a/tests/unit/gpu/xenos_base_test.cpp b/tests/unit/gpu/xenos_base_test.cpp
 index 261c1f3..5ceb7ab 100644
 --- a/tests/unit/gpu/xenos_base_test.cpp

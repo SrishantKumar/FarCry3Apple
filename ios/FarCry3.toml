@@ -1,0 +1,22 @@
+[runtime]
+scribble_heap = true
+title_memory_mb = 0
+
+[kernel]
+license_mask = 1
+
+[gpu]
+vblank_rate = 62.0
+
+[gpu.vulkan]
+submit_on_primary_buffer_end = false
+render_target_path = "fbo"
+
+[gpu.xenos]
+clear_memory_page_state = false
+readback_resolve = "none"
+direct_host_resolve = true
+async_shader_compilation = true
+
+[apu]
+force_stereo = true
