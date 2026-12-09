@@ -11,9 +11,10 @@ Powered by **ReXGlue SDK `0.13.1`**, **SDL3**, **Vulkan**, and **MoltenVK**.
 
 ## Download & Installation (Mac)
 
-Check the [**Releases**](https://github.com/SrishantKumar/FarCry3Apple/releases) page for the latest release notes and external `.dmg` download link (the full playable `.dmg` is ~5.5 GB, which exceeds GitHub's 2 GiB single-file release asset limit).
+- **Direct DMG Download (Google Drive, ~5.5 GB):** [**Far Cry 3 for Mac (Apple Silicon) `.dmg`**](https://drive.google.com/file/d/1mHTFwbC1VB5PHaYitO_t0lss38CP8RLJ/view?usp=sharing)
+- **GitHub Releases:** See [**v0.1.0**](https://github.com/SrishantKumar/FarCry3Apple/releases/tag/v0.1.0) on the [**Releases**](https://github.com/SrishantKumar/FarCry3Apple/releases) page for release notes (the `.dmg` is hosted on Google Drive because it exceeds GitHub's 2 GiB single-file release asset limit).
 
-1. Download the `.dmg` from the link on the latest GitHub Release.
+1. Download the `.dmg` from the Google Drive link above (or from the [**v0.1.0** release](https://github.com/SrishantKumar/FarCry3Apple/releases/tag/v0.1.0)).
 2. Open the `.dmg` and drag **Far Cry 3.app** into **Applications**.
 3. If macOS Gatekeeper blocks an ad-hoc signed community build on first launch, right-click **Far Cry 3.app** → **Open** (or clear quarantine via `xattr -cr "/Applications/Far Cry 3.app"`).
 
